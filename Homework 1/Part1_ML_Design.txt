@@ -1,0 +1,180 @@
+BAX 423 — Homework 1
+Part 1: ML Design Write-Up
+================================================================================
+
+Question 1: Frontier Model vs. Open Source for a Song Recommendation Tool
+--------------------------------------------------------------------------
+
+Why you MIGHT choose a frontier (proprietary) model:
+- Out-of-the-box performance is typically superior for nuanced tasks like
+  understanding mood, lyrical themes, or contextual intent (e.g., "workout
+  playlist" vs. "focus music") without extensive fine-tuning.
+- Frontier models often support multimodal inputs, which could allow richer
+  signals (lyrics + audio metadata + user query text) in a single model call.
+- No infrastructure overhead — you skip managing training clusters, versioning,
+  and hardware provisioning.
+- Faster iteration: you can prototype and test a recommendation concept in days
+  rather than weeks.
+
+Why you might NOT choose a frontier model:
+- Cost at scale is prohibitive. Spotify serves over 600 million users. Making
+  an API call per recommendation event — which can happen dozens of times per
+  session — could run into millions of dollars per day.
+- Data privacy and compliance. Sending users' listening histories to a
+  third-party API raises serious GDPR/CCPA concerns. You cannot send raw user
+  data to OpenAI or Anthropic without significant legal exposure.
+- Latency. API round-trips typically add 200–800ms of overhead. A song
+  recommendation needs to surface in under 100ms or users notice buffering.
+- No fine-tuning control. You cannot inject proprietary signals (internal skip
+  rates, proprietary audio embeddings) into a closed model.
+- Vendor lock-in. If the provider changes pricing or deprecates the model, your
+  production system is broken.
+
+Verdict: For a production music recommender at scale, an open-source model
+(fine-tuned on internal data, deployed on owned infrastructure) almost always
+wins on cost, latency, and data governance. A frontier model is appropriate
+only for early prototyping or for auxiliary natural-language tasks like
+playlist description generation.
+
+
+================================================================================
+
+Question 2: Feature Engineering for Spotify + Streaming Requirements
+----------------------------------------------------------------------
+
+Features you might want to compute:
+
+1. User-level interaction history
+   - Completion rate per track (did they skip after 10s or listen fully?)
+   - Skip rate by genre/artist/tempo bucket
+   - Listening session length and time-of-day patterns
+   - Repeat play count for a track
+   Streaming required? YES — skip events and completion signals arrive in
+   real-time and must be updated within the current session to avoid
+   recommending a song the user just rejected.
+
+2. Audio content features
+   - Tempo, energy, danceability, valence, acousticness (Spotify already
+     exposes these via their audio analysis API)
+   - Key and mode, loudness, speechiness
+   Streaming required? NO — these are static properties of a track. They are
+   computed once at ingest time and stored in a feature store or database.
+
+3. Collaborative filtering embeddings (user & item embeddings)
+   - Matrix factorization or two-tower model embeddings trained on historical
+     play data
+   Streaming required? NO for serving (embeddings are pre-computed and looked
+   up at inference time). YES for retraining — new plays must be streamed into
+   the training pipeline to keep embeddings fresh, but this can be done in
+   mini-batches rather than per-event.
+
+4. Trending / popularity signal
+   - Global play count in last 1h / 24h / 7d
+   - Velocity of a track (rate of increase in plays)
+   Streaming required? YES — a track can go viral within hours (e.g., from
+   a TikTok post). This must be computed from a streaming aggregation layer
+   (e.g., Kafka + Flink) to remain useful.
+
+5. Contextual features
+   - Current time of day, day of week
+   - Device type (phone vs. car vs. smart speaker)
+   - Inferred activity (running, studying) from accelerometer or session metadata
+   Streaming required? YES — these change in real time with every session.
+
+6. Social graph signals
+   - What users with similar taste profiles have been listening to recently
+   Streaming required? PARTIALLY — social embeddings can be batch-refreshed
+   daily, but a real-time "friends are listening to this" feature would require
+   streaming.
+
+Summary: Audio features and long-term embeddings are batch/static. Session
+context, skip events, and popularity signals all require streaming data during
+serving.
+
+
+================================================================================
+
+Question 3: "For You" Daily Playlist vs. Real-Time Next-Song Recommendation
+-----------------------------------------------------------------------------
+
+Daily/Weekly "For You" Playlist:
+- Latency requirement: None at request time — recommendations are pre-computed
+  offline and cached before the user even opens the app.
+- Model complexity: Can afford heavier models (large neural collaborative
+  filtering, transformer-based sequential models) because they run on batch
+  infrastructure overnight.
+- Feature freshness: Staleness of 24h is acceptable. You do not need a live
+  feature store — a daily batch ETL into a data warehouse is sufficient.
+- Infrastructure: Batch compute (Spark, BigQuery ML, or a scheduled training
+  pipeline). Results written to a key-value store (e.g., Redis) keyed by
+  user ID.
+- Feedback loop: Weekly or daily retraining cycle is fine.
+
+Real-Time Next-Song Recommendation:
+- Latency requirement: Must return a result in under 100ms (ideally <50ms) to
+  avoid a gap between tracks. This eliminates any model that requires a forward
+  pass at inference time on a heavy architecture.
+- Model complexity: Must use pre-computed embeddings with an Approximate
+  Nearest Neighbor (ANN) index (e.g., FAISS, ScaNN) for sub-millisecond
+  lookup. The "model" at serving time is essentially a vector similarity search.
+- Feature freshness: The current session context (last 3 songs played, current
+  skip behavior) must be available in real time via a streaming feature store
+  (e.g., Feast + Kafka).
+- Infrastructure: A live feature store + ANN index + low-latency serving layer
+  (e.g., a gRPC microservice). Requires significantly more engineering.
+- Feedback loop: Requires online or near-online model updates, or at minimum
+  very frequent (hourly) retraining to incorporate current session signals.
+
+Key difference: The "For You" playlist system is fundamentally a batch system
+with high model capacity. The real-time recommender is a retrieval system
+with strict latency constraints that forces you to pre-compute almost
+everything and keep only fast lookups at serving time.
+
+
+================================================================================
+
+Question 4: Minimizing Model Drift (Sudden Artist Popularity / New Subgenres)
+------------------------------------------------------------------------------
+
+The core challenge here is concept drift — the underlying data distribution
+shifts faster than your retraining cadence. Strategies to address this:
+
+1. Continuous / Rolling-Window Retraining
+   Retrain on a rolling window of the most recent N days of interaction data
+   rather than all historical data. This prevents the model from being
+   anchored to stale popularity signals. For example, a 30-day window weights
+   recent behavior while forgetting trends from six months ago.
+
+2. Streaming Popularity Features
+   Decouple the popularity signal from the model weights entirely. Compute
+   a real-time "trending score" for each track via a streaming aggregation
+   (Kafka + Flink counting plays per track per hour). Inject this as a feature
+   at serving time so the model can boost new artists without retraining.
+
+3. Cold-Start Pathway for New Artists / Subgenres
+   New artists have no interaction history, so collaborative filtering fails.
+   Maintain a content-based fallback pathway using audio features
+   (tempo, energy, genre tags) that does not depend on historical play data.
+   Route new catalog items through this pathway until sufficient interaction
+   data accumulates.
+
+4. Data Drift Monitoring
+   Monitor feature distributions continuously (e.g., using PSI — Population
+   Stability Index — or KL divergence). Alert and trigger an emergency retrain
+   when a tracked signal (e.g., genre distribution of played tracks) shifts
+   beyond a threshold. This catches sudden cultural moments (a viral song,
+   a TV show driving a subgenre spike) before accuracy degrades significantly.
+
+5. Ensemble / Model Blending at Serving Time
+   Blend predictions from a stable long-term model (trained on months of data)
+   and a short-term model (trained on the last 7 days). Weight the short-term
+   model more heavily for users who are actively engaging with new content.
+   This provides a graceful transition during trend shifts without fully
+   replacing the well-calibrated long-term model.
+
+6. Explicit "New & Trending" Module
+   Treat the new-artist / emerging-subgenre use case as a separate module
+   entirely — a lightweight ranker trained specifically to identify breakout
+   content based on velocity metrics (rate of increase in plays, social media
+   mention spikes). Inject its outputs into the main recommendation slate at a
+   fixed exploration rate (epsilon-greedy or UCB-style bandit).
